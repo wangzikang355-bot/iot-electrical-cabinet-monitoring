@@ -85,6 +85,11 @@ Data Acquisition  Alarm Logic    Local Web UI     REST API        Blynk Cloud
                                  End User
 
 ---
+## Blynk Dashboard
+<img width="2535" height="1270" alt="8e70e6fc1a5f8379b7709177c5551b01" src="https://github.com/user-attachments/assets/3c27be8f-463b-41d9-8409-509157154201" />
+<img width="2536" height="1264" alt="149d50854e8c1eb50686b70c97165056" src="https://github.com/user-attachments/assets/084b9bde-5a23-402d-8cbf-b0a2497490d8" />
+<img width="2554" height="1271" alt="8a8b4abaccedde0cac91ae61fcdf206a" src="https://github.com/user-attachments/assets/cb2d9028-00be-4abb-9769-909ed3bf7289" />
+
 
 ## Web Dashboard
 
@@ -92,13 +97,6 @@ Data Acquisition  Alarm Logic    Local Web UI     REST API        Blynk Cloud
 <img width="1170" height="2421" alt="91586f51546406fb2134bc4df3a6cab4" src="https://github.com/user-attachments/assets/41e6cbac-b028-4beb-998e-3b2734d67c4a" />
 <img width="1170" height="2409" alt="9ba79d462e9da797bf1d24724ceb40a4" src="https://github.com/user-attachments/assets/f4f235f5-a2d8-4f34-9c4e-5c6273fd6af8" />
 
-
----
-
-## Blynk Dashboard
-<img width="1170" height="2400" alt="8c9a99b9f82e590acace566e9b265f13" src="https://github.com/user-attachments/assets/105fbe07-8578-4a07-8e49-b18639851316" />
-<img width="1170" height="2421" alt="91586f51546406fb2134bc4df3a6cab4" src="https://github.com/user-attachments/assets/6ca85b9a-fb34-4a65-9325-c303a852137d" />
-<img width="1170" height="2409" alt="9ba79d462e9da797bf1d24724ceb40a4" src="https://github.com/user-attachments/assets/cd548794-795a-444b-ac53-795af0713762" />
 
 
 
