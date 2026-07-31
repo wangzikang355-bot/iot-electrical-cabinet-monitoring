@@ -1,0 +1,1129 @@
+#define BLYNK_PRINT Serial
+#define BLYNK_TEMPLATE_ID "TMPL5iupVkOCn"
+#define BLYNK_TEMPLATE_NAME "Electrical Cabinet Monitor"
+#define BLYNK_AUTH_TOKEN "YOUR_BLYNK_AUTH_TOKEN"
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <PZEM004Tv30.h>
+#include <BlynkSimpleEsp32.h>
+#include <math.h>
+
+/*
+  ESP32 Real-Time Electrical Distribution Cabinet Monitoring System (Final Integrated Version)
+
+  Features:
+  1. PZEM-004T V3: voltage, current, active power, cumulative energy, frequency, and power factor
+  2. Three DS18B20 sensors: cabinet air, incoming-line area, and load-area temperatures
+  3. Real-time mobile web monitoring with one-second refresh
+  4. ESP32 creates its own access point and can simultaneously connect to a router or mobile hotspot
+  5. Alarms for undervoltage, overvoltage, overcurrent, overtemperature, sensor disconnection, and meter disconnection
+  6. Red/green LEDs, local active buzzer, and physical mute button
+  7. Alarm thresholds can be changed on the web interface and stored in ESP32 NVS for power-loss retention
+  8. Web controls for muting/restoring the buzzer and resetting PZEM energy
+  9. Real-time history charts and browser-based CSV export
+
+  Target board: Freenove ESP32-WROVER / standard ESP32
+  Arduino IDE board option: ESP32 Wrover Module
+
+  Required libraries:
+  - PZEM004Tv30
+  - OneWire
+  - DallasTemperature
+*/
+
+// ============================================================
+// 1. User Configuration: Wi-Fi
+// ============================================================
+
+// The ESP32 always creates this access point. Connect a phone and open http://192.168.4.1
+const char* AP_SSID = "Cabinet-Monitor";
+const char* AP_PASSWORD = "ChangeMe123";  // must contain at least 8 characters
+
+// Optional: allow the ESP32 to connect simultaneously to a home Wi-Fi network or mobile hotspot.
+// Leave these as empty strings "" when not needed; access-point mode will still work.
+const char* STA_SSID = "YOUR_WIFI_SSID";
+const char* STA_PASSWORD = "YOUR_WIFI_PASSWORD";
+
+// ============================================================
+// 2. User Configuration: Pin Assignments
+// ============================================================
+
+// PZEM UART：PZEM TX -> ESP32 GPIO13，PZEM RX <- ESP32 GPIO14
+constexpr int PZEM_RX_PIN = 13;
+constexpr int PZEM_TX_PIN = 14;
+
+// Each of the three DS18B20 modules uses a dedicated GPIO pin
+constexpr int TEMP1_PIN = 32;
+constexpr int TEMP2_PIN = 33;
+constexpr int TEMP3_PIN = 25;
+
+// Local status LEDs and buzzer
+constexpr int GREEN_LED_PIN = 21;
+constexpr int RED_LED_PIN = 22;
+constexpr int BUZZER_PIN = 23;
+constexpr int MUTE_BUTTON_PIN = 27;  // connect the other side of the button to GND
+
+// Most active buzzer modules are active HIGH; set this to false if your module uses inverse logic
+constexpr bool BUZZER_ACTIVE_HIGH = true;
+
+// ============================================================
+// 3. Sampling and Default Thresholds
+// ============================================================
+
+constexpr unsigned long PZEM_INTERVAL_MS = 1000;
+constexpr unsigned long TEMP_INTERVAL_MS = 1000;
+constexpr unsigned long TEMP_CONVERSION_MS = 250;  // Allow sufficient conversion time for DS18B20 sensors at 10-bit resolution
+constexpr unsigned long WIFI_RECONNECT_MS = 15000;
+constexpr unsigned long BUTTON_DEBOUNCE_MS = 50;
+constexpr unsigned long BLYNK_RECONNECT_MS = 10000;
+constexpr unsigned long BLYNK_CHANGE_CHECK_MS = 1000;
+constexpr unsigned long BLYNK_FORCE_UPLOAD_MS = 600000;  // 10-minute heartbeat to reduce cloud message usage
+
+// Default values for first use; web changes are stored in the ESP32
+float maxTemperatureC = 60.0f;
+float maxCurrentA = 1.0f;
+float minVoltageV = 200.0f;
+float maxVoltageV = 250.0f;
+
+// ============================================================
+// 4. Device Objects
+// ============================================================
+
+WebServer server(80);
+Preferences preferences;
+
+PZEM004Tv30 pzem(Serial2, PZEM_RX_PIN, PZEM_TX_PIN);
+
+OneWire oneWire1(TEMP1_PIN);
+OneWire oneWire2(TEMP2_PIN);
+OneWire oneWire3(TEMP3_PIN);
+
+DallasTemperature tempSensor1(&oneWire1);
+DallasTemperature tempSensor2(&oneWire2);
+DallasTemperature tempSensor3(&oneWire3);
+
+// ============================================================
+// 5. Real-Time Data
+// ============================================================
+
+struct ElectricalData {
+  float voltage = NAN;
+  float current = NAN;
+  float power = NAN;
+  float energy = NAN;
+  float frequency = NAN;
+  float powerFactor = NAN;
+  bool online = false;
+  unsigned long lastSuccessMs = 0;
+};
+
+struct TemperatureData {
+  float value = NAN;
+  bool online = false;
+};
+
+ElectricalData meter;
+TemperatureData temperatures[3];
+
+bool hasMeterAttempt = false;
+bool hasTemperatureAttempt = false;
+bool temperatureConversionPending = false;
+
+unsigned long lastPzemReadMs = 0;
+unsigned long lastTempCycleMs = 0;
+unsigned long tempRequestMs = 0;
+unsigned long lastWiFiReconnectMs = 0;
+unsigned long lastBlynkReconnectMs = 0;
+unsigned long lastBlynkChangeCheckMs = 0;
+unsigned long lastBlynkForceUploadMs = 0;
+uint8_t lastCloudEventAlarmMask = 0;
+bool blynkConfigured = false;
+
+float lastCloudVoltage = NAN;
+float lastCloudCurrent = NAN;
+float lastCloudPower = NAN;
+float lastCloudEnergy = NAN;
+float lastCloudFrequency = NAN;
+float lastCloudPowerFactor = NAN;
+float lastCloudTemperatures[3] = {NAN, NAN, NAN};
+int lastCloudAlarmActive = -1;
+int lastCloudMeterOnline = -1;
+int lastCloudRssi = 999;
+
+// ============================================================
+// 6. Alarm States
+// ============================================================
+
+enum AlarmBit : uint8_t {
+  ALARM_METER_OFFLINE = 1 << 0,
+  ALARM_TEMP_SENSOR_OFFLINE = 1 << 1,
+  ALARM_HIGH_TEMPERATURE = 1 << 2,
+  ALARM_HIGH_CURRENT = 1 << 3,
+  ALARM_LOW_VOLTAGE = 1 << 4,
+  ALARM_HIGH_VOLTAGE = 1 << 5
+};
+
+uint8_t alarmMask = 0;
+bool buzzerMuted = false;
+
+// Button debounce
+bool lastRawButtonState = HIGH;
+bool stableButtonState = HIGH;
+unsigned long lastButtonChangeMs = 0;
+
+// ============================================================
+// 7. Mobile Web Interface
+// ============================================================
+
+const char INDEX_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+  <title>Real-Time Electrical Cabinet Monitoring</title>
+  <style>
+    :root {
+      --bg:#eef2f6; --card:#ffffff; --text:#16202a; --muted:#687480;
+      --ok:#137a3d; --bad:#c62828; --warn:#a35a00; --line:#d9e0e7;
+      --accent:#135f9b;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:Arial,"Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); }
+    header { background:#132433; color:white; padding:18px 16px; }
+    header h1 { margin:0; font-size:23px; }
+    header p { margin:7px 0 0; opacity:.78; font-size:13px; }
+    main { max-width:1180px; margin:auto; padding:14px; }
+    .status { padding:14px; border-radius:12px; background:var(--card); border-left:6px solid var(--warn); box-shadow:0 2px 9px rgba(0,0,0,.08); }
+    .status.ok { border-color:var(--ok); }
+    .status.bad { border-color:var(--bad); }
+    .status-title { font-size:18px; font-weight:700; }
+    .status-detail { margin-top:6px; color:var(--muted); font-size:14px; line-height:1.45; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:11px; margin-top:13px; }
+    .card { background:var(--card); padding:15px; border-radius:12px; box-shadow:0 2px 9px rgba(0,0,0,.07); min-height:103px; }
+    .label { color:var(--muted); font-size:13px; }
+    .value { margin-top:9px; font-size:25px; font-weight:700; overflow-wrap:anywhere; }
+    .sub { margin-top:6px; font-size:12px; color:var(--muted); }
+    .section { margin-top:14px; background:var(--card); padding:15px; border-radius:12px; box-shadow:0 2px 9px rgba(0,0,0,.07); }
+    .section h2 { margin:0 0 12px; font-size:18px; }
+    .bad-text { color:var(--bad); }
+    .ok-text { color:var(--ok); }
+    .warn-text { color:var(--warn); }
+    .controls { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:10px; }
+    label { display:block; font-size:13px; color:var(--muted); }
+    input { width:100%; margin-top:5px; padding:10px; border:1px solid var(--line); border-radius:8px; font-size:15px; }
+    button { border:0; border-radius:9px; padding:11px 14px; font-size:14px; font-weight:700; cursor:pointer; background:var(--accent); color:white; }
+    button.secondary { background:#52616f; }
+    button.danger { background:#a42121; }
+    .buttons { display:flex; flex-wrap:wrap; gap:9px; margin-top:12px; }
+    .message { margin-top:9px; min-height:20px; font-size:13px; color:var(--muted); }
+    .chart-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:11px; }
+    .chart-card { border:1px solid var(--line); border-radius:10px; padding:10px; }
+    .chart-title { font-size:13px; color:var(--muted); margin-bottom:6px; }
+    canvas { width:100%; height:150px; display:block; }
+    .network { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:8px; font-size:13px; }
+    .network div { padding:9px; background:#f6f8fa; border-radius:8px; }
+    footer { text-align:center; color:var(--muted); font-size:12px; padding:18px 5px; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Real-Time Electrical Cabinet Monitoring System</h1>
+  <p>ESP32 · PZEM-004T V3 · DS18B20 × 3</p>
+</header>
+<main>
+  <div id="statusBox" class="status">
+    <div id="statusTitle" class="status-title">Reading device data...</div>
+    <div id="statusDetail" class="status-detail">Waiting for the first data set</div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="label">Voltage</div><div id="voltage" class="value">--</div><div class="sub">V</div></div>
+    <div class="card"><div class="label">Current</div><div id="current" class="value">--</div><div class="sub">A</div></div>
+    <div class="card"><div class="label">Active Power</div><div id="power" class="value">--</div><div class="sub">W</div></div>
+    <div class="card"><div class="label">Cumulative Energy</div><div id="energy" class="value">--</div><div class="sub">kWh</div></div>
+    <div class="card"><div class="label">Frequency</div><div id="frequency" class="value">--</div><div class="sub">Hz</div></div>
+    <div class="card"><div class="label">Power Factor</div><div id="powerFactor" class="value">--</div><div class="sub">PF</div></div>
+    <div class="card"><div class="label">Cabinet Air Temperature</div><div id="temperature1" class="value">--</div><div class="sub">°C</div></div>
+    <div class="card"><div class="label">Incoming-Line Area Temperature</div><div id="temperature2" class="value">--</div><div class="sub">°C</div></div>
+    <div class="card"><div class="label">Load-Area Temperature</div><div id="temperature3" class="value">--</div><div class="sub">°C</div></div>
+  </div>
+
+  <div class="section">
+    <h2>Real-Time Trends (Last 120 Seconds)</h2>
+    <div class="chart-grid">
+      <div class="chart-card"><div class="chart-title">Voltage (V)</div><canvas id="voltageChart"></canvas></div>
+      <div class="chart-card"><div class="chart-title">Current (A)</div><canvas id="currentChart"></canvas></div>
+      <div class="chart-card"><div class="chart-title">Three-Point Temperature (°C)</div><canvas id="temperatureChart"></canvas></div>
+    </div>
+    <div class="buttons"><button class="secondary" onclick="exportCsv()">Export Current History as CSV</button></div>
+  </div>
+
+  <div class="section">
+    <h2>Alarm Thresholds</h2>
+    <div class="controls">
+      <label>Maximum Temperature (°C)<input id="maxTemperature" type="number" step="0.1"></label>
+      <label>Maximum Current (A)<input id="maxCurrent" type="number" step="0.001"></label>
+      <label>Minimum Voltage (V)<input id="minVoltage" type="number" step="0.1"></label>
+      <label>Maximum Voltage (V)<input id="maxVoltage" type="number" step="0.1"></label>
+    </div>
+    <div class="buttons">
+      <button onclick="saveConfig()">Save Thresholds</button>
+      <button id="muteButton" class="secondary" onclick="toggleMute()">Mute Alarm</button>
+      <button class="danger" onclick="resetEnergy()">Reset Cumulative Energy</button>
+    </div>
+    <div id="message" class="message"></div>
+  </div>
+
+  <div class="section">
+    <h2>Device and Network</h2>
+    <div class="network">
+      <div>Energy Meter: <strong id="meterState">--</strong></div>
+      <div>Temperature Sensors: <strong id="temperatureState">--</strong></div>
+      <div>ESP32 Access Point: <strong id="apIp">--</strong></div>
+      <div>Local Network Address: <strong id="staIp">--</strong></div>
+      <div>Connected AP Clients: <strong id="apClients">--</strong></div>
+      <div>Uptime: <strong id="uptime">--</strong></div>
+      <div>Last Update: <strong id="lastUpdate">--</strong></div>
+    </div>
+  </div>
+
+  <footer>Connect your phone to Cabinet-Monitor and open http://192.168.4.1</footer>
+</main>
+
+<script>
+const MAX_POINTS = 120;
+const history = {
+  time: [], voltage: [], current: [], power: [],
+  t1: [], t2: [], t3: []
+};
+let configLoaded = false;
+let latestData = null;
+
+function numberText(v, digits) {
+  return v === null || !Number.isFinite(Number(v)) ? "Offline" : Number(v).toFixed(digits);
+}
+
+function formatUptime(seconds) {
+  seconds = Math.floor(seconds || 0);
+  const d = Math.floor(seconds / 86400); seconds %= 86400;
+  const h = Math.floor(seconds / 3600); seconds %= 3600;
+  const m = Math.floor(seconds / 60); const s = seconds % 60;
+  return `${d}d ${h}h ${m}m ${s}s`;
+}
+
+function pushHistory(data) {
+  history.time.push(new Date().toLocaleTimeString());
+  history.voltage.push(data.voltage);
+  history.current.push(data.current);
+  history.power.push(data.power);
+  history.t1.push(data.temperature1);
+  history.t2.push(data.temperature2);
+  history.t3.push(data.temperature3);
+  for (const key of Object.keys(history)) {
+    if (history[key].length > MAX_POINTS) history[key].shift();
+  }
+}
+
+function drawChart(canvasId, datasets) {
+  const canvas = document.getElementById(canvasId);
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(300, Math.floor(rect.width * dpr));
+  canvas.height = Math.floor(150 * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const w = canvas.width / dpr, h = canvas.height / dpr;
+  ctx.clearRect(0, 0, w, h);
+
+  let values = [];
+  datasets.forEach(ds => ds.data.forEach(v => { if (v !== null && Number.isFinite(Number(v))) values.push(Number(v)); }));
+  if (!values.length) {
+    ctx.fillStyle = '#687480'; ctx.font = '13px Arial'; ctx.fillText('No valid data available', 12, 24); return;
+  }
+
+  let min = Math.min(...values), max = Math.max(...values);
+  if (Math.abs(max - min) < 0.001) { max += 1; min -= 1; }
+  const pad = (max - min) * 0.12;
+  min -= pad; max += pad;
+  const left = 44, right = 8, top = 10, bottom = 22;
+  const plotW = w - left - right, plotH = h - top - bottom;
+
+  ctx.strokeStyle = '#d9e0e7'; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = top + (plotH * i / 4);
+    ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(w - right, y); ctx.stroke();
+    const label = (max - (max - min) * i / 4).toFixed(2);
+    ctx.fillStyle = '#687480'; ctx.font = '10px Arial'; ctx.fillText(label, 2, y + 3);
+  }
+
+  datasets.forEach(ds => {
+    ctx.strokeStyle = ds.color; ctx.lineWidth = 2; ctx.beginPath();
+    let started = false;
+    ds.data.forEach((raw, i) => {
+      if (raw === null || !Number.isFinite(Number(raw))) { started = false; return; }
+      const x = left + (ds.data.length <= 1 ? 0 : plotW * i / (MAX_POINTS - 1));
+      const y = top + plotH * (max - Number(raw)) / (max - min);
+      if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+    });
+    ctx.stroke();
+  });
+}
+
+function renderCharts() {
+  drawChart('voltageChart', [{data:history.voltage,color:'#135f9b'}]);
+  drawChart('currentChart', [{data:history.current,color:'#b24b00'}]);
+  drawChart('temperatureChart', [
+    {data:history.t1,color:'#c62828'},
+    {data:history.t2,color:'#137a3d'},
+    {data:history.t3,color:'#6b3fa0'}
+  ]);
+}
+
+function alarmMessages(d) {
+  const list = [];
+  if (d.alarmMeterOffline) list.push('Energy meter communication lost');
+  if (d.alarmTempSensorOffline) list.push('Temperature sensor disconnected');
+  if (d.alarmHighTemperature) list.push('Temperature exceeds threshold');
+  if (d.alarmHighCurrent) list.push('Current exceeds threshold');
+  if (d.alarmLowVoltage) list.push('Voltage below threshold');
+  if (d.alarmHighVoltage) list.push('Voltage above threshold');
+  return list;
+}
+
+function renderData(d) {
+  latestData = d;
+  document.getElementById('voltage').textContent = numberText(d.voltage, 1);
+  document.getElementById('current').textContent = numberText(d.current, 3);
+  document.getElementById('power').textContent = numberText(d.power, 1);
+  document.getElementById('energy').textContent = numberText(d.energy, 3);
+  document.getElementById('frequency').textContent = numberText(d.frequency, 1);
+  document.getElementById('powerFactor').textContent = numberText(d.powerFactor, 2);
+  document.getElementById('temperature1').textContent = numberText(d.temperature1, 2);
+  document.getElementById('temperature2').textContent = numberText(d.temperature2, 2);
+  document.getElementById('temperature3').textContent = numberText(d.temperature3, 2);
+
+  const alarms = alarmMessages(d);
+  const box = document.getElementById('statusBox');
+  const title = document.getElementById('statusTitle');
+  const detail = document.getElementById('statusDetail');
+  if (!d.monitoringReady) {
+    box.className = 'status'; title.textContent = 'System Initialising'; detail.textContent = 'Reading the first set of meter and temperature data';
+  } else if (alarms.length) {
+    box.className = 'status bad'; title.textContent = 'SYSTEM ALARM';
+    detail.textContent = alarms.join('; ') + (d.buzzerMuted ? '; buzzer muted' : '');
+  } else {
+    box.className = 'status ok'; title.textContent = 'SYSTEM NORMAL'; detail.textContent = 'All configured measurements are within their threshold limits';
+  }
+
+  document.getElementById('meterState').textContent = d.meterOnline ? 'Online' : 'Offline';
+  document.getElementById('meterState').className = d.meterOnline ? 'ok-text' : 'bad-text';
+  const onlineCount = [d.temperature1Online,d.temperature2Online,d.temperature3Online].filter(Boolean).length;
+  document.getElementById('temperatureState').textContent = `${onlineCount}/3 Online`;
+  document.getElementById('temperatureState').className = onlineCount === 3 ? 'ok-text' : 'bad-text';
+  document.getElementById('apIp').textContent = d.apIp;
+  document.getElementById('staIp').textContent = d.staConnected ? d.staIp : 'Not connected to external Wi-Fi';
+  document.getElementById('apClients').textContent = d.apClients;
+  document.getElementById('uptime').textContent = formatUptime(d.uptimeSeconds);
+  document.getElementById('lastUpdate').textContent = new Date().toLocaleTimeString();
+  document.getElementById('muteButton').textContent = d.buzzerMuted ? 'Restore Alarm Sound' : 'Mute Alarm';
+
+  if (!configLoaded) {
+    document.getElementById('maxTemperature').value = d.maxTemperature;
+    document.getElementById('maxCurrent').value = d.maxCurrent;
+    document.getElementById('minVoltage').value = d.minVoltage;
+    document.getElementById('maxVoltage').value = d.maxVoltage;
+    configLoaded = true;
+  }
+
+  pushHistory(d);
+  renderCharts();
+}
+
+async function updateData() {
+  try {
+    const response = await fetch('/api/data', {cache:'no-store'});
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    renderData(await response.json());
+  } catch (error) {
+    const box = document.getElementById('statusBox');
+    box.className = 'status bad';
+    document.getElementById('statusTitle').textContent = 'Web interface lost communication with ESP32';
+    document.getElementById('statusDetail').textContent = error.message;
+  }
+}
+
+async function saveConfig() {
+  const params = new URLSearchParams({
+    maxTemperature: document.getElementById('maxTemperature').value,
+    maxCurrent: document.getElementById('maxCurrent').value,
+    minVoltage: document.getElementById('minVoltage').value,
+    maxVoltage: document.getElementById('maxVoltage').value
+  });
+  const response = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:params});
+  const result = await response.json();
+  document.getElementById('message').textContent = result.message;
+  if (result.ok) configLoaded = false;
+}
+
+async function toggleMute() {
+  const response = await fetch('/api/mute', {method:'POST'});
+  const result = await response.json();
+  document.getElementById('message').textContent = result.message;
+  updateData();
+}
+
+async function resetEnergy() {
+  if (!confirm('Reset the PZEM cumulative energy value?')) return;
+  const response = await fetch('/api/reset-energy', {method:'POST'});
+  const result = await response.json();
+  document.getElementById('message').textContent = result.message;
+  updateData();
+}
+
+function exportCsv() {
+  let csv = 'time,voltage_V,current_A,power_W,temp1_C,temp2_C,temp3_C\n';
+  for (let i = 0; i < history.time.length; i++) {
+    csv += [history.time[i],history.voltage[i],history.current[i],history.power[i],history.t1[i],history.t2[i],history.t3[i]]
+      .map(v => v === null ? '' : v).join(',') + '\n';
+  }
+  const blob = new Blob([csv], {type:'text/csv;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'cabinet_monitor_history.csv'; a.click();
+  URL.revokeObjectURL(url);
+}
+
+window.addEventListener('resize', renderCharts);
+updateData();
+setInterval(updateData, 1000);
+</script>
+</body>
+</html>
+)HTML";
+
+// ============================================================
+// 8. Utility Functions
+// ============================================================
+
+bool validFloat(float value) {
+  return isfinite(value);
+}
+
+String jsonFloat(float value, uint8_t digits = 2) {
+  if (!validFloat(value)) return "null";
+  return String(value, static_cast<unsigned int>(digits));
+}
+
+void setBuzzer(bool on) {
+  const uint8_t activeLevel = BUZZER_ACTIVE_HIGH ? HIGH : LOW;
+  const uint8_t inactiveLevel = BUZZER_ACTIVE_HIGH ? LOW : HIGH;
+  digitalWrite(BUZZER_PIN, on ? activeLevel : inactiveLevel);
+}
+
+bool isValidTemperature(float value) {
+  return validFloat(value) && value != DEVICE_DISCONNECTED_C && value >= -55.0f && value <= 125.0f;
+}
+
+void loadThresholds() {
+  preferences.begin("cabmon", false);
+  maxTemperatureC = preferences.getFloat("maxtemp", 60.0f);
+  maxCurrentA = preferences.getFloat("maxcurr", 1.0f);
+  minVoltageV = preferences.getFloat("minvolt", 200.0f);
+  maxVoltageV = preferences.getFloat("maxvolt", 250.0f);
+}
+
+void saveThresholds() {
+  preferences.putFloat("maxtemp", maxTemperatureC);
+  preferences.putFloat("maxcurr", maxCurrentA);
+  preferences.putFloat("minvolt", minVoltageV);
+  preferences.putFloat("maxvolt", maxVoltageV);
+}
+
+// ============================================================
+// 9. Sensor Reading
+// ============================================================
+
+void readPzem() {
+  hasMeterAttempt = true;
+
+  const float newVoltage = pzem.voltage();
+  const float newCurrent = pzem.current();
+  const float newPower = pzem.power();
+  const float newEnergy = pzem.energy();
+  const float newFrequency = pzem.frequency();
+  const float newPowerFactor = pzem.pf();
+
+  const bool allValid = validFloat(newVoltage) &&
+                        validFloat(newCurrent) &&
+                        validFloat(newPower) &&
+                        validFloat(newEnergy) &&
+                        validFloat(newFrequency) &&
+                        validFloat(newPowerFactor);
+
+  meter.online = allValid;
+
+  if (allValid) {
+    meter.voltage = newVoltage;
+    meter.current = newCurrent;
+    meter.power = newPower;
+    meter.energy = newEnergy;
+    meter.frequency = newFrequency;
+    meter.powerFactor = newPowerFactor;
+    meter.lastSuccessMs = millis();
+  } else {
+    // Do not present stale values as real-time data when a device is offline
+    meter.voltage = NAN;
+    meter.current = NAN;
+    meter.power = NAN;
+    meter.energy = NAN;
+    meter.frequency = NAN;
+    meter.powerFactor = NAN;
+  }
+}
+
+void startTemperatureConversion() {
+  tempSensor1.requestTemperatures();
+  tempSensor2.requestTemperatures();
+  tempSensor3.requestTemperatures();
+  temperatureConversionPending = true;
+  tempRequestMs = millis();
+}
+
+void finishTemperatureConversion() {
+  const float values[3] = {
+    tempSensor1.getTempCByIndex(0),
+    tempSensor2.getTempCByIndex(0),
+    tempSensor3.getTempCByIndex(0)
+  };
+
+  for (int i = 0; i < 3; ++i) {
+    temperatures[i].online = isValidTemperature(values[i]);
+    temperatures[i].value = temperatures[i].online ? values[i] : NAN;
+  }
+
+  hasTemperatureAttempt = true;
+  temperatureConversionPending = false;
+  lastTempCycleMs = millis();
+}
+
+// ============================================================
+// 10. Alarms and Outputs
+// ============================================================
+
+void updateAlarmState() {
+  if (!(hasMeterAttempt && hasTemperatureAttempt)) {
+    alarmMask = 0;
+    return;
+  }
+
+  uint8_t newMask = 0;
+
+  if (!meter.online) newMask |= ALARM_METER_OFFLINE;
+
+  const bool allTemperatureSensorsOnline = temperatures[0].online &&
+                                           temperatures[1].online &&
+                                           temperatures[2].online;
+  if (!allTemperatureSensorsOnline) newMask |= ALARM_TEMP_SENSOR_OFFLINE;
+
+  bool highTemperature = false;
+  for (const TemperatureData& sensor : temperatures) {
+    if (sensor.online && sensor.value >= maxTemperatureC) {
+      highTemperature = true;
+      break;
+    }
+  }
+  if (highTemperature) newMask |= ALARM_HIGH_TEMPERATURE;
+
+  if (meter.online) {
+    if (meter.current >= maxCurrentA) newMask |= ALARM_HIGH_CURRENT;
+    if (meter.voltage <= minVoltageV) newMask |= ALARM_LOW_VOLTAGE;
+    if (meter.voltage >= maxVoltageV) newMask |= ALARM_HIGH_VOLTAGE;
+  }
+
+  // Automatically clear the previous mute state when a new alarm category appears
+  const uint8_t newAlarmBits = newMask & static_cast<uint8_t>(~alarmMask);
+  if (newAlarmBits != 0) buzzerMuted = false;
+
+  alarmMask = newMask;
+  if (alarmMask == 0) buzzerMuted = false;
+}
+
+void updateLocalOutputs() {
+  const bool monitoringReady = hasMeterAttempt && hasTemperatureAttempt;
+  const bool alarmActive = monitoringReady && alarmMask != 0;
+  const bool healthy = monitoringReady && !alarmActive;
+
+  digitalWrite(GREEN_LED_PIN, healthy ? HIGH : LOW);
+
+  // Flash the alarm LED to distinguish it from the steady green normal-status LED
+  const bool redOn = alarmActive && ((millis() / 500) % 2 == 0);
+  digitalWrite(RED_LED_PIN, redOn ? HIGH : LOW);
+
+  // Buzzer: sound for 300 ms every second to avoid continuous activation
+  const bool buzzerOn = alarmActive && !buzzerMuted && (millis() % 1000 < 300);
+  setBuzzer(buzzerOn);
+}
+
+void handleMuteButton() {
+  const bool rawState = digitalRead(MUTE_BUTTON_PIN);
+
+  if (rawState != lastRawButtonState) {
+    lastRawButtonState = rawState;
+    lastButtonChangeMs = millis();
+  }
+
+  if (millis() - lastButtonChangeMs >= BUTTON_DEBOUNCE_MS && rawState != stableButtonState) {
+    stableButtonState = rawState;
+    if (stableButtonState == LOW) {
+      buzzerMuted = !buzzerMuted;
+    }
+  }
+}
+
+// ============================================================
+// 11. Wi-Fi
+// ============================================================
+
+void startWiFi() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
+
+  const IPAddress apIp(192, 168, 4, 1);
+  const IPAddress gateway(192, 168, 4, 1);
+  const IPAddress subnet(255, 255, 255, 0);
+  WiFi.softAPConfig(apIp, gateway, subnet);
+
+  const bool apStarted = WiFi.softAP(AP_SSID, AP_PASSWORD, 1, false, 4);
+  Serial.printf("ESP32 hotspot: %s\n", apStarted ? "started" : "failed");
+  Serial.printf("AP SSID: %s\n", AP_SSID);
+  Serial.print("AP dashboard: http://");
+  Serial.println(WiFi.softAPIP());
+
+  if (strlen(STA_SSID) > 0) {
+    WiFi.begin(STA_SSID, STA_PASSWORD);
+    Serial.printf("Connecting to external Wi-Fi: %s\n", STA_SSID);
+  }
+}
+
+void maintainStationWiFi() {
+  if (strlen(STA_SSID) == 0 || WiFi.status() == WL_CONNECTED) return;
+
+  if (millis() - lastWiFiReconnectMs >= WIFI_RECONNECT_MS) {
+    lastWiFiReconnectMs = millis();
+    WiFi.disconnect();
+    WiFi.begin(STA_SSID, STA_PASSWORD);
+  }
+}
+
+// ============================================================
+// 11B. Blynk Cloud Remote Monitoring
+// ============================================================
+
+void startBlynkCloud() {
+  Blynk.config(BLYNK_AUTH_TOKEN);
+  blynkConfigured = true;
+  lastBlynkReconnectMs = millis() - BLYNK_RECONNECT_MS;
+  Serial.println("Blynk cloud configured; waiting for factory Wi-Fi...");
+}
+
+void maintainBlynkCloud() {
+  if (!blynkConfigured || WiFi.status() != WL_CONNECTED) return;
+
+  if (!Blynk.connected()) {
+    const unsigned long now = millis();
+    if (now - lastBlynkReconnectMs >= BLYNK_RECONNECT_MS) {
+      lastBlynkReconnectMs = now;
+      Serial.println("Connecting to Blynk Cloud...");
+      const bool connected = Blynk.connect(3000);
+      Serial.printf("Blynk Cloud: %s\n", connected ? "connected" : "not connected");
+    }
+    return;
+  }
+
+  Blynk.run();
+}
+
+bool cloudValueChanged(float currentValue, float lastValue, float deadband) {
+  if (!isfinite(currentValue)) return false;
+  if (!isfinite(lastValue)) return true;
+  return fabsf(currentValue - lastValue) >= deadband;
+}
+
+void sendCloudFloatIfNeeded(uint8_t virtualPin,
+                            float currentValue,
+                            float& lastValue,
+                            float deadband,
+                            bool forceUpload) {
+  if (!isfinite(currentValue)) return;
+  if (forceUpload || cloudValueChanged(currentValue, lastValue, deadband)) {
+    Blynk.virtualWrite(virtualPin, currentValue);
+    lastValue = currentValue;
+  }
+}
+
+void publishDataToBlynk() {
+  if (!Blynk.connected()) return;
+
+  const unsigned long now = millis();
+  if (now - lastBlynkChangeCheckMs < BLYNK_CHANGE_CHECK_MS) return;
+  lastBlynkChangeCheckMs = now;
+
+  const bool forceUpload =
+      (lastBlynkForceUploadMs == 0) ||
+      (now - lastBlynkForceUploadMs >= BLYNK_FORCE_UPLOAD_MS);
+  if (forceUpload) lastBlynkForceUploadMs = now;
+
+  // Upload immediately when values change significantly; send a complete heartbeat every 10 minutes even when values remain stable.
+  sendCloudFloatIfNeeded(V0, meter.voltage, lastCloudVoltage, 1.0f, forceUpload);
+  sendCloudFloatIfNeeded(V1, meter.current, lastCloudCurrent, 0.02f, forceUpload);
+  sendCloudFloatIfNeeded(V2, meter.power, lastCloudPower, 5.0f, forceUpload);
+  sendCloudFloatIfNeeded(V3, meter.energy, lastCloudEnergy, 0.001f, forceUpload);
+  sendCloudFloatIfNeeded(V4, meter.frequency, lastCloudFrequency, 0.10f, forceUpload);
+  sendCloudFloatIfNeeded(V5, meter.powerFactor, lastCloudPowerFactor, 0.02f, forceUpload);
+  sendCloudFloatIfNeeded(V6, temperatures[0].value, lastCloudTemperatures[0], 0.30f, forceUpload);
+  sendCloudFloatIfNeeded(V7, temperatures[1].value, lastCloudTemperatures[1], 0.30f, forceUpload);
+  sendCloudFloatIfNeeded(V8, temperatures[2].value, lastCloudTemperatures[2], 0.30f, forceUpload);
+
+  const int alarmActive = alarmMask != 0 ? 1 : 0;
+  if (forceUpload || alarmActive != lastCloudAlarmActive) {
+    Blynk.virtualWrite(V9, alarmActive);
+    lastCloudAlarmActive = alarmActive;
+  }
+
+  const int meterOnline = meter.online ? 1 : 0;
+  if (forceUpload || meterOnline != lastCloudMeterOnline) {
+    Blynk.virtualWrite(V10, meterOnline);
+    lastCloudMeterOnline = meterOnline;
+  }
+
+  const int rssi = WiFi.RSSI();
+  if (forceUpload || lastCloudRssi == 999 || abs(rssi - lastCloudRssi) >= 5) {
+    Blynk.virtualWrite(V11, rssi);
+    lastCloudRssi = rssi;
+  }
+
+  if (forceUpload) {
+    Blynk.virtualWrite(V12, millis() / 1000UL);
+  }
+}
+
+void publishNewAlarmEventsToBlynk() {
+  if (!Blynk.connected()) return;
+
+  const uint8_t risingBits = alarmMask & static_cast<uint8_t>(~lastCloudEventAlarmMask);
+
+  if (risingBits & ALARM_METER_OFFLINE) {
+    Blynk.logEvent("meter_offline", "PZEM meter communication lost");
+  }
+  if (risingBits & ALARM_TEMP_SENSOR_OFFLINE) {
+    Blynk.logEvent("temperature_sensor_fault", "One or more temperature sensors are offline");
+  }
+  if (risingBits & ALARM_HIGH_TEMPERATURE) {
+    Blynk.logEvent("high_temperature", "Cabinet temperature exceeded the configured threshold");
+  }
+  if (risingBits & ALARM_HIGH_CURRENT) {
+    Blynk.logEvent("high_current", "Current exceeded the configured threshold");
+  }
+  if (risingBits & (ALARM_LOW_VOLTAGE | ALARM_HIGH_VOLTAGE)) {
+    Blynk.logEvent("voltage_fault", "Voltage is outside the configured range");
+  }
+
+  lastCloudEventAlarmMask = alarmMask;
+}
+
+// ============================================================
+// 12. Web API
+// ============================================================
+
+void sendJson(int statusCode, const String& body) {
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  server.send(statusCode, "application/json; charset=utf-8", body);
+}
+
+void handleRoot() {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
+}
+
+void handleApiData() {
+  const bool monitoringReady = hasMeterAttempt && hasTemperatureAttempt;
+  const bool staConnected = WiFi.status() == WL_CONNECTED;
+
+  String json;
+  json.reserve(1500);
+  json += "{";
+
+  json += "\"voltage\":" + jsonFloat(meter.voltage, 2) + ",";
+  json += "\"current\":" + jsonFloat(meter.current, 3) + ",";
+  json += "\"power\":" + jsonFloat(meter.power, 2) + ",";
+  json += "\"energy\":" + jsonFloat(meter.energy, 3) + ",";
+  json += "\"frequency\":" + jsonFloat(meter.frequency, 2) + ",";
+  json += "\"powerFactor\":" + jsonFloat(meter.powerFactor, 2) + ",";
+
+  json += "\"temperature1\":" + jsonFloat(temperatures[0].value, 2) + ",";
+  json += "\"temperature2\":" + jsonFloat(temperatures[1].value, 2) + ",";
+  json += "\"temperature3\":" + jsonFloat(temperatures[2].value, 2) + ",";
+
+  json += "\"meterOnline\":" + String(meter.online ? "true" : "false") + ",";
+  json += "\"temperature1Online\":" + String(temperatures[0].online ? "true" : "false") + ",";
+  json += "\"temperature2Online\":" + String(temperatures[1].online ? "true" : "false") + ",";
+  json += "\"temperature3Online\":" + String(temperatures[2].online ? "true" : "false") + ",";
+  json += "\"monitoringReady\":" + String(monitoringReady ? "true" : "false") + ",";
+
+  json += "\"alarmMeterOffline\":" + String((alarmMask & ALARM_METER_OFFLINE) ? "true" : "false") + ",";
+  json += "\"alarmTempSensorOffline\":" + String((alarmMask & ALARM_TEMP_SENSOR_OFFLINE) ? "true" : "false") + ",";
+  json += "\"alarmHighTemperature\":" + String((alarmMask & ALARM_HIGH_TEMPERATURE) ? "true" : "false") + ",";
+  json += "\"alarmHighCurrent\":" + String((alarmMask & ALARM_HIGH_CURRENT) ? "true" : "false") + ",";
+  json += "\"alarmLowVoltage\":" + String((alarmMask & ALARM_LOW_VOLTAGE) ? "true" : "false") + ",";
+  json += "\"alarmHighVoltage\":" + String((alarmMask & ALARM_HIGH_VOLTAGE) ? "true" : "false") + ",";
+  json += "\"buzzerMuted\":" + String(buzzerMuted ? "true" : "false") + ",";
+
+  json += "\"maxTemperature\":" + String(maxTemperatureC, 1) + ",";
+  json += "\"maxCurrent\":" + String(maxCurrentA, 3) + ",";
+  json += "\"minVoltage\":" + String(minVoltageV, 1) + ",";
+  json += "\"maxVoltage\":" + String(maxVoltageV, 1) + ",";
+
+  json += "\"apIp\":\"" + WiFi.softAPIP().toString() + "\",";
+  json += "\"staConnected\":" + String(staConnected ? "true" : "false") + ",";
+  json += "\"staIp\":\"" + (staConnected ? WiFi.localIP().toString() : String("")) + "\",";
+  json += "\"blynkConnected\":" + String(Blynk.connected() ? "true" : "false") + ",";
+  json += "\"apClients\":" + String(WiFi.softAPgetStationNum()) + ",";
+  json += "\"uptimeSeconds\":" + String(millis() / 1000UL);
+
+  json += "}";
+  sendJson(200, json);
+}
+
+void handleApiConfig() {
+  if (!server.hasArg("maxTemperature") ||
+      !server.hasArg("maxCurrent") ||
+      !server.hasArg("minVoltage") ||
+      !server.hasArg("maxVoltage")) {
+    sendJson(400, "{\"ok\":false,\"message\":\"Incomplete parameters\"}");
+    return;
+  }
+
+  const float newMaxTemperature = server.arg("maxTemperature").toFloat();
+  const float newMaxCurrent = server.arg("maxCurrent").toFloat();
+  const float newMinVoltage = server.arg("minVoltage").toFloat();
+  const float newMaxVoltage = server.arg("maxVoltage").toFloat();
+
+  const bool valid = newMaxTemperature > 0.0f && newMaxTemperature <= 125.0f &&
+                     newMaxCurrent > 0.0f && newMaxCurrent <= 100.0f &&
+                     newMinVoltage >= 0.0f && newMinVoltage < newMaxVoltage &&
+                     newMaxVoltage <= 300.0f;
+
+  if (!valid) {
+    sendJson(400, "{\"ok\":false,\"message\":\"Invalid threshold range; please check the values\"}");
+    return;
+  }
+
+  maxTemperatureC = newMaxTemperature;
+  maxCurrentA = newMaxCurrent;
+  minVoltageV = newMinVoltage;
+  maxVoltageV = newMaxVoltage;
+  saveThresholds();
+  updateAlarmState();
+
+  sendJson(200, "{\"ok\":true,\"message\":\"Thresholds saved and retained after power loss\"}");
+}
+
+void handleApiMute() {
+  buzzerMuted = !buzzerMuted;
+  sendJson(200, String("{\"ok\":true,\"message\":\"") +
+                    (buzzerMuted ? "Buzzer muted" : "Alarm sound restored") + "\"}");
+}
+
+void handleApiResetEnergy() {
+  const bool success = pzem.resetEnergy();
+  if (success) {
+    meter.energy = 0.0f;
+    sendJson(200, "{\"ok\":true,\"message\":\"Cumulative energy reset successfully\"}");
+  } else {
+    sendJson(500, "{\"ok\":false,\"message\":\"Energy reset failed; check PZEM communication\"}");
+  }
+}
+
+void handleNotFound() {
+  sendJson(404, "{\"ok\":false,\"message\":\"Not found\"}");
+}
+
+void startWebServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/data", HTTP_GET, handleApiData);
+  server.on("/api/config", HTTP_POST, handleApiConfig);
+  server.on("/api/mute", HTTP_POST, handleApiMute);
+  server.on("/api/reset-energy", HTTP_POST, handleApiResetEnergy);
+  server.onNotFound(handleNotFound);
+  server.begin();
+  Serial.println("Web server started");
+}
+
+// ============================================================
+// 12B. Blynk Remote Control: Thresholds, Mute, and Energy Reset
+// ============================================================
+
+BLYNK_CONNECTED() {
+  // Synchronise the device's current values with the cloud widgets whenever it reconnects.
+  Blynk.virtualWrite(V20, maxTemperatureC);
+  Blynk.virtualWrite(V21, maxCurrentA);
+  Blynk.virtualWrite(V22, minVoltageV);
+  Blynk.virtualWrite(V23, maxVoltageV);
+  Blynk.virtualWrite(V24, buzzerMuted ? 1 : 0);
+}
+
+BLYNK_WRITE(V20) {
+  const float value = param.asFloat();
+  if (value > 0.0f && value <= 125.0f) {
+    maxTemperatureC = value;
+    saveThresholds();
+  }
+}
+
+BLYNK_WRITE(V21) {
+  const float value = param.asFloat();
+  if (value > 0.0f && value <= 100.0f) {
+    maxCurrentA = value;
+    saveThresholds();
+  }
+}
+
+BLYNK_WRITE(V22) {
+  const float value = param.asFloat();
+  if (value >= 0.0f && value < maxVoltageV) {
+    minVoltageV = value;
+    saveThresholds();
+  }
+}
+
+BLYNK_WRITE(V23) {
+  const float value = param.asFloat();
+  if (value > minVoltageV && value <= 300.0f) {
+    maxVoltageV = value;
+    saveThresholds();
+  }
+}
+
+BLYNK_WRITE(V24) {
+  buzzerMuted = param.asInt() != 0;
+}
+
+BLYNK_WRITE(V25) {
+  if (param.asInt() == 1 && pzem.resetEnergy()) {
+    meter.energy = 0.0f;
+    Blynk.virtualWrite(V25, 0);
+  }
+}
+
+// ============================================================
+// 13. Serial Logging
+// ============================================================
+
+void printStatusToSerial() {
+  static unsigned long lastPrintMs = 0;
+  if (millis() - lastPrintMs < 5000) return;
+  lastPrintMs = millis();
+
+  Serial.println("\n========== CABINET MONITOR ==========");
+  if (meter.online) {
+    Serial.printf("V=%.1f V, I=%.3f A, P=%.1f W, E=%.3f kWh, F=%.1f Hz, PF=%.2f\n",
+                  meter.voltage, meter.current, meter.power, meter.energy,
+                  meter.frequency, meter.powerFactor);
+  } else {
+    Serial.println("PZEM: OFFLINE");
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    if (temperatures[i].online) {
+      Serial.printf("T%d=%.2f C ", i + 1, temperatures[i].value);
+    } else {
+      Serial.printf("T%d=OFFLINE ", i + 1);
+    }
+  }
+  Serial.println();
+  Serial.printf("Alarm mask: 0x%02X, muted: %s\n", alarmMask, buzzerMuted ? "yes" : "no");
+  Serial.print("AP dashboard: http://");
+  Serial.println(WiFi.softAPIP());
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("LAN dashboard: http://");
+    Serial.println(WiFi.localIP());
+  }
+}
+
+// ============================================================
+// 14. Arduino setup / loop
+// ============================================================
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\nStarting ESP32 Electrical Cabinet Monitor...");
+
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  pinMode(RED_LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(MUTE_BUTTON_PIN, INPUT_PULLUP);
+
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
+  setBuzzer(false);
+
+  loadThresholds();
+
+  tempSensor1.begin();
+  tempSensor2.begin();
+  tempSensor3.begin();
+
+  // 10-bit resolution balances measurement precision and web-interface responsiveness
+  tempSensor1.setResolution(10);
+  tempSensor2.setResolution(10);
+  tempSensor3.setResolution(10);
+
+  // Use non-blocking conversion to prevent the web interface from freezing while waiting for temperature readings
+  tempSensor1.setWaitForConversion(false);
+  tempSensor2.setWaitForConversion(false);
+  tempSensor3.setWaitForConversion(false);
+
+  startWiFi();
+  startBlynkCloud();
+  startWebServer();
+
+  // Start the first temperature conversion immediately; PZEM readings begin directly in loop()
+  startTemperatureConversion();
+  lastPzemReadMs = millis() - PZEM_INTERVAL_MS;
+}
+
+void loop() {
+  const unsigned long now = millis();
+
+  server.handleClient();
+  maintainStationWiFi();
+  maintainBlynkCloud();
+  handleMuteButton();
+
+  if (now - lastPzemReadMs >= PZEM_INTERVAL_MS) {
+    lastPzemReadMs = now;
+    readPzem();
+  }
+
+  if (temperatureConversionPending) {
+    if (now - tempRequestMs >= TEMP_CONVERSION_MS) {
+      finishTemperatureConversion();
+    }
+  } else if (now - lastTempCycleMs >= TEMP_INTERVAL_MS) {
+    startTemperatureConversion();
+  }
+
+  updateAlarmState();
+  publishNewAlarmEventsToBlynk();
+  publishDataToBlynk();
+  updateLocalOutputs();
+  printStatusToSerial();
+
+  delay(2);
+}
